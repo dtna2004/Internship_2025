@@ -1,0 +1,631 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Phân tích Điều luật - Minimal Version</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; background: #f5f5f5; }
+        .container { max-width: 1200px; margin: 0 auto; background: white; padding: 20px; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
+        .section { margin-bottom: 20px; padding: 15px; border: 1px solid #ddd; border-radius: 5px; }
+        .section h3 { margin-top: 0; color: #333; }
+        input, textarea, select { width: 100%; padding: 8px; margin: 5px 0; border: 1px solid #ddd; border-radius: 4px; box-sizing: border-box; }
+        button { padding: 10px 20px; margin: 5px; border: none; border-radius: 4px; cursor: pointer; font-weight: bold; }
+        .btn-start { background: #007bff; color: white; }
+        .btn-pause { background: #ffc107; color: black; }
+        .btn-stop { background: #dc3545; color: white; }
+        .btn-download { background: #28a745; color: white; }
+        button:disabled { background: #6c757d; cursor: not-allowed; }
+        .progress-bar { width: 100%; height: 20px; background: #e9ecef; border-radius: 10px; overflow: hidden; margin: 10px 0; }
+        .progress-fill { height: 100%; background: #007bff; width: 0%; transition: width 0.3s; text-align: center; line-height: 20px; color: white; font-size: 12px; }
+        #log { background: #f8f9fa; border: 1px solid #dee2e6; padding: 10px; height: 200px; overflow-y: auto; font-family: monospace; font-size: 12px; white-space: pre-wrap; }
+        table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+        th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+        th { background: #f8f9fa; font-weight: bold; }
+        .highlight { background: yellow; font-weight: bold; }
+        .remove-btn { background: #dc3545; color: white; padding: 2px 6px; font-size: 10px; }
+        .editable { background: #fff; border: 1px solid #ddd; padding: 2px 4px; min-height: 16px; }
+        .valid { color: green; font-weight: bold; }
+        .invalid { color: red; font-weight: bold; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>⚖️ Phân tích Điều luật - Context Analysis</h1>
+        
+        <div class="section">
+            <h3>🔑 Cấu hình</h3>
+            <label>Gemini API Keys (mỗi key một dòng):</label>
+            <textarea id="apiKeysInput" rows="3" placeholder="Nhập API keys..."></textarea>
+            
+            <label>Context words (số từ mỗi bên):</label>
+            <input type="number" id="contextWordsInput" value="25" min="4" max="35">
+            
+            <label>File JSON bản án:</label>
+            <input type="file" id="jsonFileInput" accept=".json">
+            
+            <label>Phạm vi ID (để trống = tất cả):</label>
+            <div style="display: flex; gap: 10px;">
+                <input type="number" id="startIdInput" placeholder="Từ ID...">
+                <input type="number" id="endIdInput" placeholder="Đến ID...">
+            </div>
+        </div>
+
+        <div class="section">
+            <h3>⏯️ Điều khiển</h3>
+            <div>
+                <button id="startBtn" class="btn-start" onclick="startProcessing()">Bắt đầu</button>
+                <button id="pauseBtn" class="btn-pause" onclick="togglePause()" disabled>Tạm dừng</button>
+                <button id="stopBtn" class="btn-stop" onclick="stopProcessing()" disabled>Dừng</button>
+            </div>
+            
+            <div class="progress-bar">
+                <div id="progressFill" class="progress-fill">0%</div>
+            </div>
+            <div id="statusText">Chờ bắt đầu...</div>
+            <div id="log"></div>
+        </div>
+
+        <div class="section" id="resultsSection" style="display: none;">
+            <h3>📊 Kết quả</h3>
+            <button class="btn-download" onclick="downloadCSV()">💾 Tải CSV</button>
+            <div style="max-height: 500px; overflow: auto; margin-top: 10px;">
+                <table id="resultsTable">
+                    <thead>
+                        <tr>
+                            <th>ID</th>
+                            <th>Điểm</th>
+                            <th>Khoản</th>
+                            <th>Điều</th>
+                            <th>Loại</th>
+                            <th>Ghi chú</th>
+                            <th>Trích dẫn</th>
+                            <th>Check</th>
+                            <th>Xóa</th>
+                        </tr>
+                    </thead>
+                    <tbody id="resultsBody"></tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        let apiKeys = [], originalCases = [], processingQueue = [], failedQueue = [];
+        // MODIFIED: Added array for permanently failed IDs
+        let permanentlyFailedIds = [];
+        const resultsMap = new Map();
+        let isProcessing = false, isPaused = false;
+        // MODIFIED: Set max retries to 1
+        const RATE_LIMIT = 15, RATE_WINDOW = 60000, MAX_RETRIES = 1;
+        const apiTimestamps = {};
+
+        // Load saved API keys
+        document.addEventListener('DOMContentLoaded', () => {
+            const saved = localStorage.getItem('geminiApiKeys');
+            if (saved) document.getElementById('apiKeysInput').value = saved;
+            log("System ready - Enhanced Context Analysis v9.1 (with Retry/Report)");
+        });
+
+        function log(message) {
+            const time = new Date().toLocaleTimeString();
+            document.getElementById('log').innerHTML += `[${time}] ${message}\n`;
+            document.getElementById('log').scrollTop = document.getElementById('log').scrollHeight;
+        }
+
+        // Improved context extraction with edge case handling
+        function extractLawContexts(text, contextWords = 25) {
+            const contexts = [];
+            const sentences = text.split(/[.!?]+/).filter(s => s.trim().length > 10);
+            
+            for (let i = 0; i < sentences.length; i++) {
+                const sentence = sentences[i];
+                if (!/điều\s+\d+/i.test(sentence)) continue;
+                
+                let contextText = '';
+                let wordsCollected = 0;
+                
+                let startIdx = i;
+                while (startIdx > 0 && wordsCollected < contextWords) {
+                    startIdx--;
+                    const prevWords = sentences[startIdx].trim().split(/\s+/);
+                    if (wordsCollected + prevWords.length <= contextWords) {
+                        contextText = sentences[startIdx].trim() + '. ' + contextText;
+                        wordsCollected += prevWords.length;
+                    } else {
+                        const needed = contextWords - wordsCollected;
+                        const partial = prevWords.slice(-needed).join(' ');
+                        contextText = '...' + partial + '. ' + contextText;
+                        break;
+                    }
+                }
+                
+                contextText += sentence.trim() + '.';
+                const currentWords = sentence.trim().split(/\s+/).length;
+                wordsCollected += currentWords;
+                
+                let endIdx = i;
+                while (endIdx < sentences.length - 1 && wordsCollected < contextWords * 2) {
+                    endIdx++;
+                    const nextWords = sentences[endIdx].trim().split(/\s+/);
+                    if (wordsCollected + nextWords.length <= contextWords * 2) {
+                        contextText += ' ' + sentences[endIdx].trim() + '.';
+                        wordsCollected += nextWords.length;
+                    } else {
+                        const needed = (contextWords * 2) - wordsCollected;
+                        const partial = nextWords.slice(0, needed).join(' ');
+                        contextText += ' ' + partial + '...';
+                        break;
+                    }
+                }
+                
+                if (isLegalContext(contextText)) {
+                    contexts.push({
+                        context: contextText.trim(),
+                        sentenceIndex: i,
+                        wordCount: wordsCollected
+                    });
+                }
+            }
+            
+            return deduplicateContexts(contexts);
+        }
+
+        function isLegalContext(text) {
+            const lower = text.toLowerCase();
+            const legalTerms = [
+                'bộ luật', 'điều', 'khoản', 'điểm', 'hình sự', 'tố tụng', 'thi hành án',
+                'blhs', 'bltths', 'blthahs', 'căn cứ', 'theo', 'quy định'
+            ];
+            return legalTerms.some(term => lower.includes(term)) && /điều\s+\d+/i.test(text);
+        }
+
+        function deduplicateContexts(contexts) {
+            const unique = [];
+            const seen = new Set();
+            
+            for (const ctx of contexts) {
+                const key = ctx.context.substring(0, 100);
+                if (!seen.has(key)) {
+                    seen.add(key);
+                    unique.push(ctx);
+                }
+            }
+            
+            return unique;
+        }
+
+        async function startProcessing() {
+            const apiKeysRaw = document.getElementById('apiKeysInput').value;
+            apiKeys = apiKeysRaw.split('\n').map(k => k.trim()).filter(k => k);
+            if (apiKeys.length === 0) {
+                log("❌ Cần ít nhất một API Key");
+                return;
+            }
+            localStorage.setItem('geminiApiKeys', apiKeysRaw);
+
+            const jsonFile = document.getElementById('jsonFileInput').files[0];
+            if (!jsonFile) {
+                log("❌ Cần chọn file JSON");
+                return;
+            }
+
+            try {
+                const content = await jsonFile.text();
+                const allCases = JSON.parse(content);
+                if (!Array.isArray(allCases)) throw new Error("JSON phải là array");
+                
+                const startId = parseInt(document.getElementById('startIdInput').value);
+                const endId = parseInt(document.getElementById('endIdInput').value);
+                
+                originalCases = allCases.filter(c => {
+                    const id = parseInt(c.id);
+                    return !isNaN(id) && 
+                           (isNaN(startId) || id >= startId) && 
+                           (isNaN(endId) || id <= endId);
+                });
+
+                if (originalCases.length === 0) {
+                    log("❌ Không tìm thấy case nào trong phạm vi");
+                    return;
+                }
+
+                isProcessing = true;
+                isPaused = false;
+                processingQueue = [...originalCases];
+                failedQueue = [];
+                // MODIFIED: Reset the failed IDs list on each start
+                permanentlyFailedIds = [];
+                resultsMap.clear();
+                
+                updateUI(true);
+                document.getElementById('resultsSection').style.display = 'block';
+                document.getElementById('resultsBody').innerHTML = '';
+                
+                log(`🚀 Bắt đầu xử lý ${originalCases.length} cases`);
+                processManager();
+                
+            } catch (error) {
+                log(`❌ Lỗi đọc JSON: ${error.message}`);
+            }
+        }
+
+        function togglePause() {
+            isPaused = !isPaused;
+            document.getElementById('pauseBtn').textContent = isPaused ? 'Tiếp tục' : 'Tạm dừng';
+            log(isPaused ? '⏸️ Tạm dừng' : '▶️ Tiếp tục');
+            if (!isPaused) processManager();
+        }
+
+        function stopProcessing() {
+            isProcessing = false;
+            isPaused = false;
+            updateUI(false);
+            log('🛑 Đã dừng. Tổng hợp kết quả...');
+            generateOutput();
+            // MODIFIED: Report failures on stop
+            reportFinalFailures();
+        }
+
+        function updateUI(processing) {
+            document.getElementById('startBtn').disabled = processing;
+            document.getElementById('pauseBtn').disabled = !processing;
+            document.getElementById('stopBtn').disabled = !processing;
+            ['apiKeysInput', 'jsonFileInput', 'startIdInput', 'endIdInput', 'contextWordsInput']
+                .forEach(id => document.getElementById(id).disabled = processing);
+        }
+
+        async function processManager() {
+            if (!isProcessing || isPaused) return;
+
+            let currentCase = processingQueue.shift() || failedQueue.shift();
+            if (!currentCase) {
+                log('✅ Hoàn thành! Đang tổng hợp...');
+                generateOutput();
+                // MODIFIED: Report failures on completion
+                reportFinalFailures();
+                updateUI(false);
+                return;
+            }
+
+            updateProgress();
+            const apiKey = await getAvailableApiKey();
+            if (!apiKey) {
+                processingQueue.unshift(currentCase);
+                setTimeout(processManager, 2000);
+                return;
+            }
+
+            const caseData = currentCase.caseData || currentCase;
+            const { id, case_level, text } = caseData;
+            const contextWords = parseInt(document.getElementById('contextWordsInput').value) || 25;
+            const retries = (currentCase.retries || 0);
+
+            try {
+                log(`📝 Xử lý ID: ${id} (Context: ${contextWords} từ) - Lần thử: ${retries + 1}/${MAX_RETRIES + 1}`);
+                
+                const contexts = extractLawContexts(text, contextWords);
+                log(`🎯 ID ${id}: Tìm thấy ${contexts.length} contexts`);
+                
+                if (contexts.length === 0) {
+                    resultsMap.set(id, []);
+                } else {
+                    const result = await callGeminiAPI(contexts, case_level, apiKey, id);
+                    const jsonMatch = result.match(/\{[\s\S]*\}/);
+                    
+                    if (jsonMatch) {
+                        try {
+                            const parsed = JSON.parse(jsonMatch[0].replace(/,\s*([}\]])/g, '$1'));
+                            const allLaws = parsed.laws && Array.isArray(parsed.laws) ? parsed.laws : [];
+                            resultsMap.set(id, deduplicateLaws(allLaws));
+                            log(`✅ ID ${id}: ${allLaws.length} laws found in 1 API call`);
+                        } catch (e) {
+                            // Throw error to be caught by the outer catch block to trigger a retry
+                            throw new Error(`JSON parse error: ${e.message}`);
+                        }
+                    } else {
+                        // Throw error if no JSON is found to trigger a retry
+                        throw new Error(`No JSON found in response for ID ${id}`);
+                    }
+                }
+            } catch (error) {
+                log(`❌ Error ID ${id}: ${error.message}`);
+                
+                if (retries < MAX_RETRIES) {
+                    log(`🔄 Đưa ID ${id} vào hàng đợi thử lại (lần ${retries + 1}/${MAX_RETRIES})`);
+                    failedQueue.push({ caseData: caseData, retries: retries + 1 });
+                } else {
+                    log(`🛑 ID ${id} thất bại vĩnh viễn sau ${retries + 1} lần thử. Sẽ được báo cáo cuối cùng.`);
+                    resultsMap.set(id, null); // Mark as permanently failed
+                    permanentlyFailedIds.push(id); // Add to final report list
+                }
+            }
+            
+            setTimeout(processManager, 300);
+        }
+
+        function deduplicateLaws(laws) {
+            const seen = new Set();
+            return laws.filter(law => {
+                const key = `${law.point || ''}_${law.clause || ''}_${law.article || ''}_${law.type || ''}`;
+                if (seen.has(key)) return false;
+                seen.add(key);
+                return true;
+            });
+        }
+
+        function updateProgress() {
+            const total = originalCases.length;
+            const done = total - processingQueue.length - failedQueue.length;
+            const percent = total > 0 ? Math.round((done / total) * 100) : 0;
+            
+            document.getElementById('progressFill').style.width = percent + '%';
+            document.getElementById('progressFill').textContent = percent + '%';
+            document.getElementById('statusText').textContent = 
+                `Xử lý: ${done}/${total} | Đang thử lại: ${failedQueue.length}`;
+        }
+
+        async function getAvailableApiKey() {
+            const now = Date.now();
+            for (const key of apiKeys) {
+                const recent = (apiTimestamps[key] || []).filter(t => now - t < RATE_WINDOW);
+                apiTimestamps[key] = recent;
+                if (recent.length < RATE_LIMIT) {
+                    apiTimestamps[key].push(now);
+                    return key;
+                }
+            }
+            log("⏳ Tất cả API keys đang bị giới hạn. Vui lòng chờ...");
+            return null;
+        }
+
+        async function callGeminiAPI(contexts, caseLevel, apiKey, caseId) {
+            let contextsText = '';
+            contexts.forEach((ctx, index) => {
+                contextsText += `\n--- CONTEXT ${index + 1} ---\n${ctx.context}\n`;
+            });
+
+            const prompt = `BẠN LÀ CHUYÊN GIA PHÁP LÝ. Phân tích TẤT CẢ các đoạn context sau và trích xuất TẤT CẢ các điều luật được viện dẫn từ TẤT CẢ các context.
+
+**QUY TẮC QUAN TRỌNG:**
+1. **TÁCH DÒNG BẮT BUỘC**: Mỗi viện dẫn riêng lẻ PHẢI là object JSON riêng:
+   - "khoản 1, 2 Điều 51" → 2 objects (khoản 1 + khoản 2)
+   - "Điều 331 và 333" → 2 objects (Điều 331 + Điều 333)
+   - "điểm a, b khoản 1" → 2 objects (điểm a + điểm b)
+
+2. **PHẠM VI**: Chỉ lấy đúng 3 luật: 'hình sự', 'tố tụng hình sự', 'thi hành án hình sự' để trả về kết quả ở cột "loại".
+
+3. **TRÍCH XUẤT ĐẦY ĐỦ**: 
+   - point: chỉ 1 ký tự (a, b, c, s, đ...)
+   - clause: chỉ số nguyên (1, 2, 3...)
+   - article: chỉ số nguyên (51, 331...)
+   - type: một trong 3 loại trên
+   - quote: đoạn context chứa viện dẫn này
+
+4. **LỌC NGHIÊM**: Loại bỏ "nghị quyết", "nghị định", "thông tư"
+
+5. **PHÂN TÍCH TẤT CẢ CONTEXTS**: Xem xét tất cả các context và trích xuất hết các viện dẫn, chỉ cần là có chữ điều thì đều phải trích dẫn ví dụ trường hợp "Quyền yêu cầu thi hành án, tự nguyện thi hành hoặc bị cưỡng chế thi
+hành án theo Quy định tại các Điều 6, Điều 7, Điều 9 Luật Thi hành án dân sự;
+thời hiệu thi hành án được thực hiện theo Quy định tại Điều 30 Luật Thi hành án dân
+sự." thì có 4 điều luật được trích dẫn là Điều 6, Điều 7, Điều 9, Điều 30.
+
+6. **TRẢ VỀ ĐÚNG TUYỆT ĐỐI ĐỊNH DẠNG JSON VỚI THỨ TỰ ĐIỂM KHOẢN ĐIỀU TƯƠNG ỨNG KHÔNG ĐƯỢC NHẦM LẪN NẾU KHÔNG MUỐN ĐI TÙ** 
+
+7. **TRONG VĂN BẢN SẼ LUÔN CÓ THỨ TỰ ĐIỂM->KHOẢN->ĐIỀU (NẾU ĐẦY ĐỦ)** 
+
+8. ** Cột note chỉ ghi án sơ thẩm thôi ** ngoài ra không ghi gì hết. Nghị quyết số ... vứt hết không viết vào nhé.
+
+**ĐỊNH DẠNG JSON:**
+{
+  "laws": [
+    {
+      "point": "a",
+      "clause": "1", 
+      "article": "51",
+      "type": "hình sự",
+      "note": "${caseLevel === 'Phúc thẩm' ? caseLevel : ''}",
+      "quote": "[Context chứa viện dẫn này]"
+    }
+  ]
+}
+
+**VÍ DỤ PHÂN TÍCH:**
+Context: "Căn cứ điểm a, s khoản 1, khoản 2 Điều 51 BLHS"
+Output: 4 objects riêng biệt:
+- điểm a khoản 1 Điều 51
+- điểm s khoản 1 Điều 51  
+- điểm a khoản 2 Điều 51
+- điểm s khoản 2 Điều 51
+
+**TẤT CẢ CONTEXTS CẦN PHÂN TÍCH (ID: ${caseId}):**
+${contextsText}
+
+HÃY PHÂN TÍCH TẤT CẢ ${contexts.length} CONTEXTS TRÊN VÀ TRẢ VỀ JSON DUY NHẤT CHỨA TẤT CẢ ĐIỀU LUẬT TÌM ĐƯỢC:`;
+
+            const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key=${apiKey}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    contents: [{ parts: [{ text: prompt }] }],
+                    generationConfig: { temperature: 0.1, topK: 1, topP: 1, maxOutputTokens: 8192 },
+                    safetySettings: [
+                        { "category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE" },
+                        { "category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE" },
+                        { "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE" },
+                        { "category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE" }
+                    ]
+                })
+            });
+
+            if (!response.ok) {
+                const error = await response.json();
+                throw new Error(`API Error ${response.status}: ${error.error?.message || 'Unknown'}`);
+            }
+
+            const data = await response.json();
+            if (!data.candidates?.[0]?.content?.parts?.[0]?.text) {
+                throw new Error('Empty API response');
+            }
+
+            return data.candidates[0].content.parts[0].text;
+        }
+        
+        // NEW FUNCTION: Reports all IDs that failed after all retries.
+        function reportFinalFailures() {
+            if (permanentlyFailedIds.length > 0) {
+                log('--- BÁO CÁO LỖI CUỐI CÙNG ---');
+                log(`🚨 Các Case ID sau không thể hoàn thành sau ${MAX_RETRIES + 1} lần thử:`);
+                log(permanentlyFailedIds.join(', '));
+                log('-----------------------------');
+            }
+        }
+
+        function checkLawValidity(law) {
+            const quote = (law.quote || '').toLowerCase();
+            const type = (law.type || '').toLowerCase();
+            
+            const validKeywords = {
+                'hình sự': ['blhs', 'bộ luật hình sự', 'hình sự'],
+                'tố tụng hình sự': ['bltths', 'bộ luật tố tụng hình sự', 'tố tụng'],
+                'thi hành án hình sự': ['blthahs', 'thi hành án']
+            };
+            
+            if (validKeywords[type]) {
+                return validKeywords[type].some(k => quote.includes(k));
+            }
+            
+            return /điều\s+\d+/i.test(quote) && (quote.includes('bộ luật') || quote.includes('bl'));
+        }
+
+        function highlightQuote(quote, point, clause, article) {
+            let result = quote;
+            
+            if (point) result = result.replace(new RegExp(`(điểm\\s+${point})`, 'gi'), '<span class="highlight">$1</span>');
+            if (clause) result = result.replace(new RegExp(`(khoản\\s+${clause})`, 'gi'), '<span class="highlight">$1</span>');
+            if (article) result = result.replace(new RegExp(`(điều\\s+${article})`, 'gi'), '<span class="highlight">$1</span>');
+            
+            return result;
+        }
+
+        function createEditableCell(content) {
+            return `<div class="editable" contenteditable="true" onblur="updateCSV()">${content}</div>`;
+        }
+
+        function removeRow(btn) {
+            const row = btn.closest('tr');
+            const id = row.cells[0].textContent;
+            const article = row.cells[3].querySelector('.editable').textContent;
+            
+            if (confirm(`Xóa dòng ID ${id} - Điều ${article}?`)) {
+                row.remove();
+                updateCSV();
+                log(`🗑️ Đã xóa: ID ${id}`);
+            }
+        }
+
+        function updateCSV() {
+            log("🔄 Đang cập nhật nội dung CSV từ các thay đổi trên bảng...");
+
+            const tbody = document.getElementById('resultsBody');
+            if (!tbody) {
+                log("❌ Không tìm thấy bảng kết quả để cập nhật.");
+                return;
+            }
+            
+            let updatedCsvContent = 'case_id,point,clause,article,type,note\n';
+            
+            const rows = tbody.querySelectorAll('tr');
+            
+            rows.forEach(row => {
+                const cells = row.cells;
+                
+                const id = cells[0].textContent.trim();
+                const point = cells[1].querySelector('.editable').textContent.trim();
+                const clause = cells[2].querySelector('.editable').textContent.trim();
+                const article = cells[3].querySelector('.editable').textContent.trim();
+                const type = cells[4].querySelector('.editable').textContent.trim();
+                const note = cells[5].querySelector('.editable').textContent.trim();
+
+                const escapeQuotes = (str) => `"${(str || '').replace(/"/g, '""')}"`;
+
+                const csvRow = [
+                    id,
+                    escapeQuotes(point),
+                    escapeQuotes(clause),
+                    escapeQuotes(article),
+                    escapeQuotes(type),
+                    escapeQuotes(note)
+                ].join(',');
+
+                updatedCsvContent += csvRow + '\n';
+            });
+
+            window.csvContent = updatedCsvContent;
+            
+            log("✅ Nội dung CSV đã được cập nhật thành công.");
+        }
+
+        function generateOutput() {
+            log('📊 Tạo bảng kết quả...');
+            const tbody = document.getElementById('resultsBody');
+            tbody.innerHTML = '';
+            
+            let csvContent = 'case_id,point,clause,article,type,note\n';
+            
+            for (const caseData of originalCases) {
+                const { id } = caseData;
+                const laws = resultsMap.get(id);
+                // MODIFIED: Skip permanently failed IDs in the output table
+                if (!laws) {
+                    log(`ℹ️ Bỏ qua ID ${id} trong kết quả vì xử lý thất bại.`);
+                    continue;
+                };
+                
+                for (const law of laws) {
+                    const isValid = checkLawValidity(law);
+                    const highlightedQuote = highlightQuote(law.quote || '', law.point, law.clause, law.article);
+                    
+                    csvContent += `${id},"${law.point || ''}","${law.clause || ''}","${law.article || ''}","${law.type || ''}","${(law.note || '').replace(/"/g, '""')}"\n`;
+                    
+                    const row = tbody.insertRow();
+                    row.innerHTML = `
+                        <td>${id}</td>
+                        <td>${createEditableCell(law.point || '')}</td>
+                        <td>${createEditableCell(law.clause || '')}</td>
+                        <td>${createEditableCell(law.article || '')}</td>
+                        <td>${createEditableCell(law.type || '')}</td>
+                        <td>${createEditableCell(law.note || '')}</td>
+                        <td style="max-width: 300px; word-wrap: break-word;">${highlightedQuote}</td>
+                        <td><span class="${isValid ? 'valid' : 'invalid'}">${isValid ? '✅' : '❌'}</span></td>
+                        <td><button class="remove-btn" onclick="removeRow(this)">🗑️</button></td>
+                    `;
+                }
+            }
+            
+            window.csvContent = csvContent;
+            log('✅ Tạo bảng hoàn tất');
+        }
+
+        function downloadCSV() {
+            if (!window.csvContent) {
+                log('❌ Không có dữ liệu CSV');
+                return;
+            }
+            
+            const blob = new Blob([window.csvContent], { type: 'text/csv;charset=utf-8;' });
+            const link = document.createElement('a');
+            link.href = URL.createObjectURL(blob);
+            
+            const timestamp = new Date().toISOString().slice(0, 19).replace(/:/g, '-');
+            link.download = `law_analysis_${timestamp}.csv`;
+            
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            URL.revokeObjectURL(link.href);
+            
+            log(`💾 Đã tải: law_analysis_${timestamp}.csv`);
+        }
+    </script>
+</body>
+</html>
